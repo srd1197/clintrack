@@ -687,7 +687,7 @@
     </div>
     <div class="mrow">
       <div class="mfield full">
-        <label>Anchor date — the pay date the balance above is from</label>
+        <label>Anchor date — the pay-period END date (Friday) that balance is from. PTO you log after this date is subtracted automatically.</label>
         <input type="date" id="ptoLastPayDate">
       </div>
     </div>
@@ -841,9 +841,11 @@ let todayProviders  = JSON.parse(localStorage.getItem('ct_f_providers')||'[]'); 
 // anchorBalance + (whole pay periods since anchorDate) × accrualHrs, capped at max.
 // This makes it idempotent — re-rendering or reloading always recomputes the same
 // number, so the accrual clock can never drift out of step with the balance again.
+const PTO_MODEL_V2_KEY    = 'ct_pto_model_v2';
+const PTO_PAY_CYCLE_START = '2026-03-21'; // a Saturday that starts a pay period (periods end on Fridays)
 const PTO_DEFAULTS = {
-  anchorDate:    '2026-07-24', // pay date the balance below is known-good as of
-  anchorBalance: 46.80,        // regular PTO hours as of anchorDate (from Sean's ledger)
+  anchorDate:    '2026-12-11', // pay-period END date the balance below is known-good as of
+  anchorBalance: 77.30,        // regular PTO hours as of anchorDate (SEAN PTO sheet, PP25)
   purchased:     36.97,        // separate bank — only ever changed by hand
   accrualHrs:    9.85,
   payPeriodDays: 14,
@@ -1572,7 +1574,7 @@ function renderLog(){
     </tr>`).join('');
 }
 
-function delEntry(i){if(!confirm('Delete this entry?'))return;entries.splice(i,1);localStorage.setItem(K.entries,JSON.stringify(entries));renderLog();renderPeriod(activePeriodTab);}
+function delEntry(i){if(!confirm('Delete this entry?'))return;entries.splice(i,1);localStorage.setItem(K.entries,JSON.stringify(entries));renderLog();renderPeriod(activePeriodTab);try{renderPTO();}catch(_){}}
 function clearAll(){if(!confirm('Clear all local entries?\n\nThis does NOT delete anything from your Google Sheet.'))return;entries=[];localStorage.removeItem(K.entries);renderLog();renderPeriod(activePeriodTab);}
 
 // ── EDIT ENTRY ────────────────────────────────
@@ -1796,14 +1798,25 @@ function renderPeriod(tab) {
 // ── PTO TRACKER ───────────────────────────────
 function loadPTO(){
   const saved = localStorage.getItem(K.pto);
-  if(!saved) return {...PTO_DEFAULTS};
+  if(!saved){ localStorage.setItem(PTO_MODEL_V2_KEY, '1'); return {...PTO_DEFAULTS}; }
   const s = JSON.parse(saved);
   // Migrate legacy shape (balance + lastPayDate) → anchor shape
   if(s.anchorBalance === undefined && s.balance !== undefined){
     s.anchorBalance = s.balance;
     s.anchorDate    = s.lastPayDate || PTO_DEFAULTS.anchorDate;
   }
-  return {...PTO_DEFAULTS, ...s}; // backfill any missing fields
+  const merged = {...PTO_DEFAULTS, ...s}; // backfill any missing fields
+  // One-time move to the v2 model: the old anchor had PTO deductions baked in
+  // (and was clamped at 0), so re-anchor to the reconciled SEAN PTO balance.
+  if(!localStorage.getItem(PTO_MODEL_V2_KEY)){
+    merged.anchorDate    = PTO_DEFAULTS.anchorDate;
+    merged.anchorBalance = PTO_DEFAULTS.anchorBalance;
+    merged.updatedAt     = Date.now();
+    localStorage.setItem(PTO_MODEL_V2_KEY, '1');
+    localStorage.setItem(K.pto, JSON.stringify(merged));
+    try { syncPTOToSheet(merged); } catch(_){}
+  }
+  return merged;
 }
 
 function savePTOState(state){
@@ -1862,14 +1875,35 @@ function restorePTOFromSheet(){
 // Derive the current regular balance + accrual dates from the stored anchor.
 // Pure function of {anchorDate, anchorBalance, accrualHrs, payPeriodDays, maxBalance}
 // — no state is mutated, so it can be called any number of times safely.
+// Accruals land on the REAL pay-period end dates (Fridays, from PAY_PERIOD_ANCHOR),
+// not "every 14 days from whatever date was typed as the anchor".
+// PTO logged in the app is subtracted live from entries dated after the anchor,
+// so deleting or editing a PTO day fixes the balance by itself, and nothing is
+// ever clamped away.
+function ptoPayEndOnOrBefore(d){
+  const first = new Date(PTO_PAY_CYCLE_START + 'T00:00:00'); first.setDate(first.getDate() + 13); // first period end
+  const days  = Math.floor((d - first) / 86400000);
+  const k     = Math.floor(days / 14);
+  const e = new Date(first); e.setDate(first.getDate() + k * 14);
+  return e;
+}
+function ptoYMD(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+function ptoTakenSince(anchorDate){
+  return entries
+    .filter(e => e.type === 'PTO' && e.date && e.date > anchorDate)
+    .reduce((acc,e) => acc + (parseFloat(e.totalHrs)||0), 0);
+}
 function ptoDerived(state){
   const anchor  = new Date((state.anchorDate||PTO_DEFAULTS.anchorDate) + 'T00:00:00');
   const now_    = new Date(today() + 'T00:00:00');
-  const periods = Math.max(0, Math.floor((now_ - anchor) / 86400000 / state.payPeriodDays));
-  const regular = Math.min(state.anchorBalance + periods * state.accrualHrs, state.maxBalance);
-  const lastAcc = new Date(anchor); lastAcc.setDate(lastAcc.getDate() + periods * state.payPeriodDays);
-  const nextAcc = new Date(anchor); nextAcc.setDate(nextAcc.getDate() + (periods + 1) * state.payPeriodDays);
-  return { regular, periods, lastAcc, nextAcc };
+  const lastEnd = ptoPayEndOnOrBefore(now_);
+  const anchorEnd = ptoPayEndOnOrBefore(anchor); // last pay end on/before the anchor
+  const periods = Math.max(0, Math.round((lastEnd - anchorEnd) / 86400000 / 14));
+  const taken   = ptoTakenSince(state.anchorDate||PTO_DEFAULTS.anchorDate);
+  const regular = Math.min(state.anchorBalance + periods * state.accrualHrs, state.maxBalance) - taken;
+  const lastAcc = periods > 0 ? lastEnd : anchorEnd;
+  const nextAcc = new Date(lastEnd); nextAcc.setDate(nextAcc.getDate() + 14);
+  return { regular, periods, lastAcc, nextAcc, taken };
 }
 
 function renderPTO(){
@@ -1889,7 +1923,7 @@ function renderPTO(){
 
   // Projected year-end: regular now + remaining accruals through Dec 31
   const yearEnd     = new Date(new Date().getFullYear(), 11, 31);
-  const periodsLeft = Math.max(0, Math.floor((yearEnd - d.lastAcc) / 86400000 / state.payPeriodDays));
+  const periodsLeft = Math.max(0, Math.floor((yearEnd - d.nextAcc) / 86400000 / 14) + 1);
   const projected   = Math.min(d.regular + periodsLeft * state.accrualHrs, state.maxBalance);
 
   document.getElementById('ptoBalance').textContent    = d.regular.toFixed(2)+'h';
@@ -1903,7 +1937,8 @@ function renderPTO(){
 
   const payPeriodEl = document.getElementById('ptoPayPeriodInfo');
   if(payPeriodEl) payPeriodEl.innerHTML =
-    `💰 Anchored to <b>${state.anchorDate}</b> = ${state.anchorBalance.toFixed(2)}h · last accrual ${lastAccStr}`;
+    `💰 Anchored to <b>${state.anchorDate}</b> = ${state.anchorBalance.toFixed(2)}h · last accrual ${lastAccStr}`
+    + (d.taken > 0 ? ` · PTO logged since: −${d.taken.toFixed(2)}h` : '');
 
   const projWithPurchased = Math.min(projected + state.purchased, state.maxBalance);
   const projEl = document.getElementById('ptoProjYear');
@@ -1913,12 +1948,10 @@ function renderPTO(){
 
 // Subtract PTO when a PTO entry is saved
 function applyPTODeduction(hrs){
-  const state = loadPTO();
-  // Lower the anchor so the derived (accrued) balance drops by exactly `hrs`.
-  // Purchased PTO is never touched automatically — Sean tracks that separately
-  // and only spends it on purpose (via Settings).
-  state.anchorBalance = Math.max(0, state.anchorBalance - hrs);
-  savePTOState(state);
+  // The balance now subtracts PTO entries dated after the anchor on its own
+  // (see ptoDerived), so there's nothing to mutate here — just redraw.
+  // (The old version lowered the anchor and clamped it at 0, which silently
+  //  threw away PTO hours once the anchor hit zero.)
   renderPTO();
 }
 
