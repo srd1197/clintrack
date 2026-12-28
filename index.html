@@ -510,7 +510,7 @@
 
   <!-- ALL DAY PTO BUTTON -->
   <div class="pto-row">
-    <button class="btn-pto" onclick="savePTO()">🌴✈️ Log All Day PTO (8h)</button>
+    <button class="btn-pto" onclick="savePTO()">🌴✈️ Log PTO (full or partial day)</button>
   </div>
 
   <!-- OUTREACH BUTTON -->
@@ -1413,14 +1413,17 @@ function saveOutreach(){
 function savePTO(){
   const date=document.getElementById('sessionDate').value;
   if(!date){toast('Please pick a date first!','err');return;}
-  if(!confirm('Log a full day PTO (8 hours) for '+date+'?'))return;
+  const ans = prompt('PTO hours for '+date+'?\n8 = full day · 4 = half day (e.g. Christmas Eve)', '8');
+  if(ans === null) return; // cancelled
+  const hrs = Math.round((parseFloat(ans)||0) * 100) / 100;
+  if(!(hrs > 0 && hrs <= 24)){ toast('Enter PTO hours between 0 and 24','err'); return; }
   const entry={
     id: Date.now().toString(),
     date,
     clinicIn:'', clinicOut:'', orIn:'', orOut:'', adminIn:'', adminOut:'',
     clinicHrs:'0.00', orHrs:'0.00', adminHrs:'0.00',
-    totalHrs:'8.00', overtime:'0.00',
-    notes:'All Day PTO',
+    totalHrs:hrs.toFixed(2), overtime:'0.00',
+    notes: hrs === 8 ? 'All Day PTO' : 'PTO ('+hrs+'h)',
     type:'PTO', synced:false
   };
   submitEntry(entry);
