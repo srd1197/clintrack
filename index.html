@@ -973,6 +973,7 @@ document.getElementById('sessionDate').addEventListener('change', e => {
 setTimeout(()=>{ renderPayPeriod(); renderCalendar(); }, 150);
 setTimeout(renderCalendar, 500); // second pass for iOS grid paint
 setTimeout(restorePTOFromSheet, 300); // pull PTO backup from the Sheet if newer
+setTimeout(newYearRollover, 1500);    // once a year: offer to zero outreach carry-in and purchased PTO
 setInterval(tick,1000);
 tick();
 // Request browser notification permission for clock-out reminders
@@ -2004,6 +2005,31 @@ function savePTOSettings(){
   toast('✅ PTO settings saved!','ok');
 }
 
+// ── NEW YEAR ROLLOVER ─────────────────────────
+// The first time the app opens in a new year, offer to reset the two things that
+// don't carry over: outreach "starting hours" (pre-app hours) and purchased PTO.
+// Regular PTO carries over by itself (anchor model), so it isn't touched.
+const ROLLOVER_KEY = 'ct_rollover_year';
+function newYearRollover(){
+  const y = new Date().getFullYear();
+  const last = parseInt(localStorage.getItem(ROLLOVER_KEY) || '2026', 10);
+  if(y <= last) return;
+  const os  = loadOutreachSettings();
+  const pto = loadPTO();
+  const msg = 'Happy New Year! Reset for ' + y + '?\n\n' +
+              '• Outreach starting hours: ' + (os.startHours||0) + 'h → 0h\n' +
+              '• Purchased PTO: ' + (pto.purchased||0).toFixed(2) + 'h → 0h\n\n' +
+              'Regular PTO carries over and is not changed.';
+  if(!confirm(msg)){ localStorage.setItem(ROLLOVER_KEY, String(y)); return; }
+  os.startHours = 0;
+  localStorage.setItem(K.outreachSettings, JSON.stringify(os));
+  pto.purchased = 0;
+  savePTOState(pto);
+  localStorage.setItem(ROLLOVER_KEY, String(y));
+  renderOutreach(); renderPTO();
+  toast('✅ Reset for ' + y + ' — outreach and purchased PTO at 0','ok');
+}
+
 // ── OUTREACH TRACKER ──────────────────────────
 function loadOutreachSettings(){
   const saved = localStorage.getItem(K.outreachSettings);
@@ -2656,7 +2682,7 @@ function renderYTD(){
   document.getElementById('ytdClinic').textContent  = tClinic.toFixed(2)+'h';
   document.getElementById('ytdOR').textContent      = tOR.toFixed(2)+'h';
   document.getElementById('ytdAdmin').textContent   = tAdmin.toFixed(2)+'h';
-  document.getElementById('ytdTotal').textContent   = tTotal.toFixed(2)+'h';
+  document.getElementById('ytdTotal').textContent   = (tTotal + tOutreach).toFixed(2)+'h'; // yearly total includes outreach
   document.getElementById('ytdAvgWeek').textContent = avgWeek+'h';
   document.getElementById('ytdDays').textContent    = workedDays;
   document.getElementById('ytdPTODays').textContent = ptoDays;
